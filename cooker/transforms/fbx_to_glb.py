@@ -190,9 +190,15 @@ def fix_materials(fbx_path: Path, input_root: Path) -> int:
     return fixed
 
 
-def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, input_root: Path):
+def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, input_root: Path, output_root: Path):
+    """Textured packs export as .gltf + .bin referencing a SHARED per-pack
+    texture dir (one atlas copy per pack, deduped by consumers). Packs with
+    no Textures dir (animation clips etc.) export as single-file .glb."""
+    import os
     output_dir.mkdir(parents=True, exist_ok=True)
-    out_file = output_dir / (fbx_path.stem + ".glb")
+    tex_dir_src = _find_texture_dir(fbx_path, input_root)
+    separate = tex_dir_src is not None
+    out_file = output_dir / (fbx_path.stem + (".gltf" if separate else ".glb"))
     if out_file.exists() and out_file.stat().st_mtime >= fbx_path.stat().st_mtime:
         print(f"SKIP (up to date): {out_file}")
         return
@@ -214,18 +220,32 @@ def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, inp
     if n_mats:
         print(f"  MATERIALS: wired {n_mats} texture(s)")
 
-    tmp_file = output_dir / (fbx_path.stem + ".tmp.glb")  # Blender forces a .glb suffix
     try:
-        bpy.ops.export_scene.gltf(
-            filepath=str(tmp_file),
-            export_format='GLB',
-            export_materials='EXPORT',
-            export_apply=True,
-        )
-        tmp_file.rename(out_file)
+        if separate:
+            # mirror the raw Textures dir location into the cooked tree and
+            # reference it relatively — Blender writes each texture there
+            # (same filename → one shared copy per pack).
+            tex_dir_out = output_root / tex_dir_src.relative_to(input_root)
+            tex_dir_out.mkdir(parents=True, exist_ok=True)
+            rel_tex = os.path.relpath(tex_dir_out, output_dir)
+            bpy.ops.export_scene.gltf(
+                filepath=str(out_file),
+                export_format='GLTF_SEPARATE',
+                export_texture_dir=rel_tex,
+                export_materials='EXPORT',
+                export_apply=True,
+            )
+        else:
+            tmp_file = output_dir / (fbx_path.stem + ".tmp.glb")
+            bpy.ops.export_scene.gltf(
+                filepath=str(tmp_file),
+                export_format='GLB',
+                export_materials='EXPORT',
+                export_apply=True,
+            )
+            tmp_file.rename(out_file)
         print(f"OK: {fbx_path.name} -> {out_file}")
     except Exception as e:
-        tmp_file.unlink(missing_ok=True)
         print(f"ERROR exporting {fbx_path.name}: {e}")
 
 
@@ -264,7 +284,7 @@ def main():
         rel = fbx.relative_to(input_dir)
         out_subdir = output_dir / rel.parent
         print(f"[{i}/{len(fbx_files)}] {rel}")
-        convert_fbx_to_gltf(fbx, out_subdir, rename_dict, input_dir)
+        convert_fbx_to_gltf(fbx, out_subdir, rename_dict, input_dir, output_dir)
 
 
 if __name__ == "__main__":
