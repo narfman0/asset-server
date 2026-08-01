@@ -97,11 +97,104 @@ def apply_rename(rename_dict):
     return renamed
 
 
-def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict):
+
+
+# ── Material / texture resolution ────────────────────────────────────────────
+# Synty FBX files reference textures by absolute paths from the authoring
+# machine, so Blender's FBX import yields textureless (white) materials.
+# After import we locate the pack's texture directory and wire the correct
+# atlas into each material's Base Color, so the exported GLB is
+# self-contained: meshes + materials + embedded textures.
+
+TEXTURE_EXTS = ('.png', '.tga', '.jpg', '.jpeg')
+
+
+def _find_texture_dir(fbx_path: Path, input_root: Path):
+    """Nearest ancestor of the FBX (up to input_root) with a Textures dir."""
+    for parent in [fbx_path.parent, *fbx_path.parents]:
+        cand = parent / "Textures"
+        if cand.is_dir():
+            return cand
+        if parent == input_root:
+            break
+    return None
+
+
+def _pack_textures(fbx_path: Path, input_root: Path):
+    tdir = _find_texture_dir(fbx_path, input_root)
+    if tdir is None:
+        return []
+    return [p for p in tdir.rglob("*")
+            if p.suffix.lower() in TEXTURE_EXTS and "normal" not in p.stem.lower()]
+
+
+def _guess_texture(mat_name: str, textures):
+    """Best-effort material name → texture file mapping (Synty conventions)."""
+    base = mat_name.lower().replace("_mat", "_texture").replace(" ", "")
+    base = base.split(".")[0]  # strip Blender .001 suffixes
+    for t in textures:
+        if t.stem.lower().replace(" ", "") == base:
+            return t
+    for t in textures:
+        stem = t.stem.lower()
+        if base and len(base) > 8 and (base in stem or stem in base):
+            return t
+    # Synty primary atlas convention: <Pack>_Texture_01_A
+    primary = [t for t in textures if "texture_01_a" in t.stem.lower()]
+    if primary:
+        return primary[0]
+    if len(textures) == 1:
+        return textures[0]
+    return None
+
+
+def fix_materials(fbx_path: Path, input_root: Path) -> int:
+    """Attach pack textures to materials that lost theirs in FBX import."""
+    textures = _pack_textures(fbx_path, input_root)
+    if not textures:
+        return 0
+    fixed = 0
+    for mat in bpy.data.materials:
+        if not mat.use_nodes or mat.node_tree is None:
+            continue
+        bsdf = next((n for n in mat.node_tree.nodes
+                     if n.type == 'BSDF_PRINCIPLED'), None)
+        if bsdf is None:
+            continue
+        base = bsdf.inputs.get('Base Color')
+        if base is None:
+            continue
+        has_valid = False
+        if base.is_linked:
+            node = base.links[0].from_node
+            if node.type == 'TEX_IMAGE' and node.image is not None:
+                img_path = Path(bpy.path.abspath(node.image.filepath))
+                if img_path.exists():
+                    has_valid = True
+                else:
+                    # broken authoring-machine path — re-find by basename
+                    for t in textures:
+                        if t.name.lower() == img_path.name.lower():
+                            node.image = bpy.data.images.load(str(t), check_existing=True)
+                            has_valid = True
+                            fixed += 1
+                            break
+        if not has_valid:
+            tex = _guess_texture(mat.name, textures)
+            if tex is not None:
+                img = bpy.data.images.load(str(tex), check_existing=True)
+                node = mat.node_tree.nodes.new('ShaderNodeTexImage')
+                node.image = img
+                mat.node_tree.links.new(node.outputs['Color'], base)
+                fixed += 1
+    return fixed
+
+
+def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, input_root: Path):
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / (fbx_path.stem + ".glb")
-    if out_file.exists():
-        print(f"SKIP (exists): {out_file}")
+    if out_file.exists() and out_file.stat().st_mtime >= fbx_path.stat().st_mtime:
+        print(f"SKIP (up to date): {out_file}")
         return
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -117,7 +210,11 @@ def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict):
         if n:
             print(f"  RENAMED: {n} bones")
 
-    tmp_file = output_dir / (fbx_path.stem + ".glb.tmp")
+    n_mats = fix_materials(fbx_path, input_root)
+    if n_mats:
+        print(f"  MATERIALS: wired {n_mats} texture(s)")
+
+    tmp_file = output_dir / (fbx_path.stem + ".tmp.glb")  # Blender forces a .glb suffix
     try:
         bpy.ops.export_scene.gltf(
             filepath=str(tmp_file),
@@ -167,7 +264,7 @@ def main():
         rel = fbx.relative_to(input_dir)
         out_subdir = output_dir / rel.parent
         print(f"[{i}/{len(fbx_files)}] {rel}")
-        convert_fbx_to_gltf(fbx, out_subdir, rename_dict)
+        convert_fbx_to_gltf(fbx, out_subdir, rename_dict, input_dir)
 
 
 if __name__ == "__main__":
