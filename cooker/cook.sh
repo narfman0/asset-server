@@ -81,6 +81,14 @@ if (( ${#fbx_mixamo[@]} > 0 )); then
     run_blender_batch "mixamo" "${fbx_mixamo[@]}" || log "mixamo batch had failures"
 fi
 
+# Post-cook: fix foliage gltf alphaMode BLEND→MASK and out-of-bounds texture
+# indices. Both cause visible artifacts in Godot at isometric angles.
+if python3 /opt/cooker/transforms/patch_gltf_materials.py "$COOKED"; then
+    log "gltf material patch complete"
+else
+    log "gltf material patch skipped (python3 unavailable?)"
+fi
+
 # Future transform hooks would go here. Stubbed for clarity:
 #   *.ogg → normalized .ogg (ffmpeg loudnorm)
 #   *.wav → .ogg
