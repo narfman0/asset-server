@@ -140,9 +140,13 @@ def _guess_texture(mat_name: str, textures):
         if base and len(base) > 8 and (base in stem or stem in base):
             return t
     # Synty primary atlas convention: <Pack>_Texture_01_A
-    primary = [t for t in textures if "texture_01_a" in t.stem.lower()]
-    if primary:
-        return primary[0]
+    # Synty primary atlas: <Pack>_Texture_01_A, or bare <Pack>_Texture_01
+    # (Nature Biomes packs drop the _A suffix).
+    for marker in ("texture_01_a", "texture_01"):
+        primary = [t for t in textures if marker in t.stem.lower()
+                   and "saturated" not in t.stem.lower()]
+        if primary:
+            return primary[0]
     if len(textures) == 1:
         return textures[0]
     return None
