@@ -10,6 +10,7 @@ Supported presets:
             (collapses Mixamo's 4-bone spine onto a 3-bone spine)
 """
 import bpy
+import re
 import sys
 import os
 from pathlib import Path
@@ -132,15 +133,25 @@ def _guess_texture(mat_name: str, textures):
     """Best-effort material name → texture file mapping (Synty conventions)."""
     base = mat_name.lower().replace("_mat", "_texture").replace(" ", "")
     base = base.split(".")[0]  # strip Blender .001 suffixes
+    # Exact stem match.
     for t in textures:
         if t.stem.lower().replace(" ", "") == base:
             return t
+    # Synty custom-shader prefix match: "grassSHD10" → strip SHD/number suffix
+    # → prefix "grass" → matches "Grass_01.tga".  Handles grass, groundCover,
+    # flower, etc. without hard-coding material names.
+    prefix = re.sub(r'(?i)(shd|mat|_mat|\d).*$', '', mat_name.lower())
+    prefix = prefix.replace("_", "").replace(" ", "")
+    if len(prefix) >= 4:
+        for t in textures:
+            if t.stem.lower().replace("_", "").startswith(prefix):
+                return t
+    # Broad partial overlap for long names.
     for t in textures:
         stem = t.stem.lower()
         if base and len(base) > 8 and (base in stem or stem in base):
             return t
-    # Synty primary atlas convention: <Pack>_Texture_01_A
-    # Synty primary atlas: <Pack>_Texture_01_A, or bare <Pack>_Texture_01
+    # Synty primary atlas: <Pack>_Texture_01_A or bare <Pack>_Texture_01
     # (Nature Biomes packs drop the _A suffix).
     for marker in ("texture_01_a", "texture_01"):
         primary = [t for t in textures if marker in t.stem.lower()
@@ -236,6 +247,7 @@ def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, inp
                 filepath=str(out_file),
                 export_format='GLTF_SEPARATE',
                 export_texture_dir=rel_tex,
+                export_image_format='PNG',
                 export_materials='EXPORT',
                 export_apply=True,
             )

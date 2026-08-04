@@ -27,10 +27,13 @@ declare -a fbx_mixamo=()
 
 while IFS= read -r -d '' src; do
     rel="${src#$RAW/}"
-    dst_glb="${COOKED}/${rel%.fbx}.glb"
-    dst_glb="${COOKED}/${rel%.FBX}.glb"  # also handle uppercase ext
-    # idempotency: skip if cooked is newer than source
-    if [[ -f "$dst_glb" && "$dst_glb" -nt "$src" ]]; then
+    rel_stem="${rel%.*}"  # strip .fbx / .FBX
+    # Textured packs → .gltf; animation packs → .glb.
+    # Skip only when the cooked output is newer than the source FBX;
+    # the Python script also checks this per-file, but the bash check
+    # avoids the ~3s Blender startup when nothing needs cooking.
+    if [[ -f "${COOKED}/${rel_stem}.gltf" && "${COOKED}/${rel_stem}.gltf" -nt "$src" ]] \
+       || [[ -f "${COOKED}/${rel_stem}.glb"  && "${COOKED}/${rel_stem}.glb"  -nt "$src" ]]; then
         continue
     fi
     # Mixamo detection — case-insensitive path match.
@@ -48,7 +51,7 @@ run_blender_batch() {
     if (( count == 0 )); then
         return 0
     fi
-    log "Blender FBX→GLB batch (${preset}): ${count} file(s)"
+    log "Blender FBX→GLTF batch (${preset}): ${count} file(s)"
     # We re-use the existing transforms/fbx_to_glb.py which walks an input
     # dir. To minimize Blender startup cost across many files we just run
     # it once over the whole RAW tree and let its own idempotency skip
