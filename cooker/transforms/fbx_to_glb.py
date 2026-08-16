@@ -109,6 +109,87 @@ def apply_rename(rename_dict):
 
 TEXTURE_EXTS = ('.png', '.tga', '.jpg', '.jpeg')
 
+# -- Corpus-wide texture index -------------------------------------------------
+# Built lazily on first use; cached per input_root for the Blender session
+# so the expensive rglob runs exactly once per Blender invocation.
+_CORPUS_INDEX = {}
+
+
+def _build_corpus_index(input_root: Path) -> dict:
+    """Map stem_lower to [Path] for every texture in every pack Textures dir."""
+    key = str(input_root)
+    if key in _CORPUS_INDEX:
+        return _CORPUS_INDEX[key]
+    index = {}
+    for tdir in input_root.rglob("Textures"):
+        if not tdir.is_dir():
+            continue
+        for p in tdir.rglob("*"):
+            if p.suffix.lower() in TEXTURE_EXTS and "normal" not in p.stem.lower():
+                index.setdefault(p.stem.lower(), []).append(p)
+    _CORPUS_INDEX[key] = index
+    return index
+
+
+def _resolve_by_stem(stem: str, pack_textures: list, input_root: Path):
+    """Find texture by stem using 4-step cascade.
+
+    1. Pack-local exact stem match.
+    2. Pack-local partial (stem is substring of texture stem, min 6 chars).
+    3. Corpus-wide exact stem match (alphabetical pick for multiples).
+    4. Corpus-wide partial match (alphabetical pick for multiples).
+    Returns Path or None.
+    """
+    sl = stem.lower()
+
+    # Step 1: pack exact
+    for t in pack_textures:
+        if t.stem.lower() == sl:
+            return t
+
+    # Step 2: pack partial (stem is a substring of texture stem)
+    if len(sl) >= 6:
+        for t in pack_textures:
+            if sl in t.stem.lower():
+                return t
+
+    # Step 2b: word-overlap (handles rename mismatches like
+    #   Building_Window_Emissive -> PolygonScifi_Background_Building_Emissive).
+    # Accept when at least 2 significant words (len>=4) overlap.
+    if len(sl) >= 6:
+        words = {w for w in sl.replace("-", "_").split("_") if len(w) >= 4}
+        if len(words) >= 2:
+            best_overlap, best_tex = 0, None
+            for t in pack_textures:
+                t_words = {w for w in t.stem.lower().replace("-", "_").split("_") if len(w) >= 4}
+                overlap = len(words & t_words)
+                if overlap >= 2 and overlap > best_overlap:
+                    best_overlap, best_tex = overlap, t
+            if best_tex is not None:
+                return best_tex
+
+    corpus = _build_corpus_index(input_root)
+
+    # Step 3: corpus exact
+    matches = corpus.get(sl, [])
+    if matches:
+        if len(matches) == 1:
+            return matches[0]
+        best = sorted(matches, key=lambda p: str(p))[0]
+        print(f"  CORPUS multi-match {stem!r}: {len(matches)} candidates, picking {best.parent.parent.name}/{best.name}")
+        return best
+
+    # Step 4: corpus partial
+    if len(sl) >= 6:
+        all_matches = [p for sk, ps in corpus.items() if sl in sk for p in ps]
+        if all_matches:
+            best = sorted(all_matches, key=lambda p: str(p))[0]
+            if len(all_matches) > 1:
+                print(f"  CORPUS partial-multi {stem!r}: {len(all_matches)}, picking {best.parent.parent.name}/{best.name}")
+            return best
+
+    return None
+
 
 def _find_texture_dir(fbx_path: Path, input_root: Path):
     """Nearest ancestor of the FBX (up to input_root) with a Textures dir."""
@@ -163,12 +244,120 @@ def _guess_texture(mat_name: str, textures):
     return None
 
 
-def fix_materials(fbx_path: Path, input_root: Path) -> int:
-    """Attach pack textures to materials that lost theirs in FBX import."""
+
+
+_MATLIST_CACHE = {}
+
+
+def _load_material_list(input_root: Path) -> dict:
+    """mesh name (lower) -> slot-ordered texture stems, parsed from the pack's
+    MaterialList_*.txt. Synty ships one per pack and it is the authoritative
+    mesh->material->texture mapping -- FBX material names are Maya lambertN
+    noise, so name-guessing can only ever find the shared atlas."""
+    key = str(input_root)
+    if key in _MATLIST_CACHE:
+        return _MATLIST_CACHE[key]
+    mapping = {}
+    for txt in Path(input_root).rglob("MaterialList_*.txt"):
+        mesh = None
+        try:
+            text = txt.read_text(errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("Mesh Name:"):
+                mesh = line.split(":", 1)[1].strip().lower()
+                mapping.setdefault(mesh, [])
+            elif line.startswith("Slot:") and mesh is not None:
+                m = re.match(r"Slot:\s*(\S+)\s*\(([^)]*)\)", line)
+                if m:
+                    mapping[mesh].append((m.group(1).strip(), m.group(2).strip()))
+    _MATLIST_CACHE[key] = mapping
+    return mapping
+
+
+def apply_material_list(fbx_path: Path, input_root: Path) -> int:
+    """Wire textures onto material slots per the pack's MaterialList (slot
+    order matches the FBX). Runs before the name-guessing fallback; shared
+    materials that would need two different textures get split."""
+    mapping = _load_material_list(input_root)
+    if not mapping:
+        return 0
     textures = _pack_textures(fbx_path, input_root)
     if not textures:
         return 0
+    by_stem = {t.stem.lower(): t for t in textures}
+    assigned = {}
     fixed = 0
+    for obj in bpy.data.objects:
+        if obj.type != 'MESH':
+            continue
+        slots = (mapping.get(obj.name.lower())
+                 or mapping.get(obj.name.lower().split('.')[0])
+                 or mapping.get(obj.data.name.lower())
+                 or mapping.get(fbx_path.stem.lower()))
+        if not slots:
+            continue
+        for i, mslot in enumerate(obj.material_slots):
+            if i >= len(slots):
+                break
+            slot_name, paren = slots[i]
+            # Candidate texture stems, most authoritative first. Some packs
+            # write the texture in the parenthetical; "custom shader" packs
+            # name textures after the slot, sometimes with a _Combined bake.
+            cands = []
+            if paren and 'custom shader' not in paren.lower():
+                cands.append(paren)
+            cands += [slot_name, slot_name + '_Combined',
+                      re.sub(r'_Mat_', '_Texture_', slot_name),
+                      re.sub(r'_(\d+_[A-Za-z])$', r'_Texture_\1', slot_name)]
+            tex = None
+            for c in cands:
+                tex = by_stem.get(c.lower())
+                if tex is not None:
+                    break
+            if tex is None:
+                continue
+            mat = mslot.material
+            if mat is None or mat.node_tree is None:
+                continue
+            if mat in assigned and assigned[mat] != tex:
+                mat = mat.copy()
+                mslot.material = mat
+            bsdf = next((n for n in mat.node_tree.nodes
+                         if n.type == 'BSDF_PRINCIPLED'), None)
+            if bsdf is None:
+                continue
+            base = bsdf.inputs.get('Base Color')
+            if base is None:
+                continue
+            img = bpy.data.images.load(str(tex), check_existing=True)
+            if base.is_linked and base.links[0].from_node.type == 'TEX_IMAGE':
+                base.links[0].from_node.image = img
+            else:
+                node = mat.node_tree.nodes.new('ShaderNodeTexImage')
+                node.image = img
+                mat.node_tree.links.new(node.outputs['Color'], base)
+            assigned[mat] = tex
+            fixed += 1
+    return fixed
+
+
+def fix_materials(fbx_path: Path, input_root: Path) -> int:
+    """Attach textures lost in FBX Windows-path import using 4-step resolution.
+
+    Per-material resolution order:
+      1. FBX embedded filepath stem -> pack-local exact, pack-local partial,
+         corpus exact, corpus partial  (handles Windows paths and .psd -> .png)
+      2. Material name -> same 4-step cascade
+      3. Material name with leading Polygon_ prefix stripped -> same cascade
+      4. _guess_texture() heuristics (SHD prefix, primary atlas fallback)
+      5. Log UNRESOLVED and skip -- no unbound/white material emitted
+    """
+    textures = _pack_textures(fbx_path, input_root)
+    fixed = 0
+    unresolved = []
     for mat in bpy.data.materials:
         if not mat.use_nodes or mat.node_tree is None:
             continue
@@ -187,22 +376,98 @@ def fix_materials(fbx_path: Path, input_root: Path) -> int:
                 if img_path.exists():
                     has_valid = True
                 else:
-                    # broken authoring-machine path — re-find by basename
-                    for t in textures:
-                        if t.name.lower() == img_path.name.lower():
-                            node.image = bpy.data.images.load(str(t), check_existing=True)
-                            has_valid = True
-                            fixed += 1
-                            break
+                    # Windows authoring-machine path that does not exist on Linux.
+                    # Re-find by stem so .psd references can map to .png/.tga.
+                    tex = _resolve_by_stem(img_path.stem, textures, input_root)
+                    if tex is not None:
+                        node.image = bpy.data.images.load(str(tex), check_existing=True)
+                        has_valid = True
+                        fixed += 1
         if not has_valid:
-            tex = _guess_texture(mat.name, textures)
+            # No image or still unresolved -- try material name then prefix-stripped hint.
+            tex = _resolve_by_stem(mat.name, textures, input_root)
+            if tex is None:
+                stripped = re.sub(r'(?i)^polygon_', '', mat.name)
+                if stripped != mat.name:
+                    tex = _resolve_by_stem(stripped, textures, input_root)
+            if tex is None:
+                tex = _guess_texture(mat.name, textures)
             if tex is not None:
                 img = bpy.data.images.load(str(tex), check_existing=True)
                 node = mat.node_tree.nodes.new('ShaderNodeTexImage')
                 node.image = img
                 mat.node_tree.links.new(node.outputs['Color'], base)
                 fixed += 1
+            else:
+                unresolved.append(mat.name)
+    for name in unresolved:
+        print(f"  UNRESOLVED: {fbx_path.name} material {name!r} -- no texture found in pack or corpus")
     return fixed
+def bake_rest_upright(fbx_path: Path) -> bool:
+    """Bake the FBX import correction (object-level rotation/scale) into
+    skinned character data so the exported bind pose stands upright at
+    metre scale. Without this the correction rides on a wrapper node and
+    the raw skeleton rest lies flat in centimetres -- any render path
+    that falls back toward the rest pose (Godot's far-from-camera
+    skinning glitch) shows a giant character on its back.
+
+    Only files with an armature and NO actions qualify: animation packs
+    keep bone-local curves relative to the unbaked rest, so baking them
+    would desync every clip. Character skins are poseless."""
+    from mathutils import Matrix
+    arms = [o for o in bpy.data.objects if o.type == 'ARMATURE']
+    if not arms:
+        return False
+    # Animation packs (ANIMATION_* on this server) must keep their node-level
+    # correction: their bone-local curves are relative to the unbaked rest.
+    # Everything else with an armature is a character/prop skin -- Synty
+    # embeds a short preview take in some skins, which we strip below.
+    if 'ANIMATION_' in str(fbx_path):
+        print("  BAKE SKIPPED: animation pack")
+        return False
+    # Static-pose actions (Synty skins embed a 1-frame take) are noise --
+    # strip them so the bake is unambiguous.
+    for a in list(bpy.data.actions):
+        bpy.data.actions.remove(a)
+    # Joints and mesh data must land in the SAME baked space, or the
+    # exporter's inverse bind matrices bridge metres to centimetres and
+    # characters render 100x too big. FBX import sometimes leaves skinned
+    # mesh objects at identity (placement rides entirely on skinning), so
+    # an identity mesh inherits its armature's correction instead.
+    def _arm_for(obj):
+        for m in obj.modifiers:
+            if m.type == 'ARMATURE' and m.object is not None:
+                return m.object
+        p = obj.parent
+        while p is not None:
+            if p.type == 'ARMATURE':
+                return p
+            p = p.parent
+        return arms[0]
+    arm_world = {a.name: a.matrix_world.copy() for a in arms}
+    def _near_identity(m):
+        ident = Matrix.Identity(4)
+        return all(abs(m[i][j] - ident[i][j]) < 1e-5
+                   for i in range(4) for j in range(4))
+    meshes = [o for o in bpy.data.objects if o.type == 'MESH']
+    mesh_T = {}
+    for obj in meshes:
+        T = obj.matrix_world.copy()
+        if _near_identity(T):
+            T = arm_world[_arm_for(obj).name]
+        mesh_T[obj.name] = T
+    for obj in meshes:
+        obj.data.transform(mesh_T[obj.name])
+    for arm in arms:
+        arm.data.transform(arm_world[arm.name])
+    # Zero LOCAL matrices only after every data.transform is done. Setting
+    # matrix_world on a child while its parent still carries the correction
+    # leaves an inverse-correction local matrix -- and the glTF exporter
+    # bakes node transforms into skinned mesh data (glTF ignores TRS on
+    # skinned nodes), which would exactly undo the bake.
+    for obj in meshes + arms:
+        obj.matrix_basis = Matrix.Identity(4)
+    return True
 
 
 def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, input_root: Path, output_root: Path):
@@ -231,9 +496,15 @@ def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, inp
         if n:
             print(f"  RENAMED: {n} bones")
 
+    n_list = apply_material_list(fbx_path, input_root)
+    if n_list:
+        print(f"  MATERIAL LIST: wired {n_list} slot(s)")
     n_mats = fix_materials(fbx_path, input_root)
     if n_mats:
         print(f"  MATERIALS: wired {n_mats} texture(s)")
+
+    if bake_rest_upright(fbx_path):
+        print("  BAKED: bind pose upright at metre scale")
 
     try:
         if separate:
@@ -247,7 +518,7 @@ def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, inp
                 filepath=str(out_file),
                 export_format='GLTF_SEPARATE',
                 export_texture_dir=rel_tex,
-                export_image_format='PNG',
+                export_image_format='AUTO',
                 export_materials='EXPORT',
                 export_apply=True,
             )
@@ -261,6 +532,16 @@ def convert_fbx_to_gltf(fbx_path: Path, output_dir: Path, rename_dict: dict, inp
             )
             tmp_file.rename(out_file)
         print(f"OK: {fbx_path.name} -> {out_file}")
+        # Warn if exported glTF has materials but zero images.
+        try:
+            import json as _json
+            with open(str(out_file)) as _jf:
+                _g = _json.load(_jf)
+            _mats = _g.get("materials") or []
+            if _mats and not (_g.get("images") or []):
+                print(f"  WARNING: {out_file.name} has {len(_mats)} material(s) but zero images")
+        except Exception:
+            pass
     except Exception as e:
         print(f"ERROR exporting {fbx_path.name}: {e}")
 
