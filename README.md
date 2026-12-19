@@ -49,6 +49,17 @@ runs with `--rename mixamo` so Mixamo's `mixamorig:*` bones get remapped to
 standard humanoid names. See the script's `RENAME_PRESETS` dict for the
 full mapping including the 4-bone-spine → 3-bone-spine collapse.
 
+## Viewer
+
+`http://host:49200/viewer/` (LAN name `http://asset-server.blastedstudios.com/viewer/`)
+browses the cooked tree one folder at a time and previews files: glTF/GLB
+models with their animation clips (play, scrub, speed, filter), skeleton,
+wireframe and stats; images, audio and text/JSON. Deep links are
+`/viewer/#/<pack>/<path>`. Folder listings come from nginx's JSON autoindex at
+`/api/ls/<path>/` (the full `index.json` is too big for a browser). The page is
+`viewer/` (three.js r179 vendored, no CDN), baked into the nginx image: rebuild
+with `docker compose up -d --build assets` after editing it.
+
 ## Index behavior
 
 The cooker writes `index.json` directly into the cooked tree
