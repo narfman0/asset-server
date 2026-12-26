@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>compare · asset-server</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  body { display: block; }
+  #cv { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .tag { position: fixed; top: 8px; background: #000a; padding: 6px 10px; border-radius: 6px; max-width: 46%; }
+  .tag b { display: block; }
+  .tag span { color: var(--dim); font-size: 12px; }
+  #ta { left: 8px; } #tb { left: calc(50% + 8px); }
+  #line { position: fixed; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--line); }
+  #bar { position: fixed; left: 50%; bottom: 10px; transform: translateX(-50%); background: #000c; border-radius: 6px;
+    padding: 6px 10px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  #bar button, #bar select { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 3px 9px; }
+  body.shot #bar { display: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "./vendor/three/build/three.module.js",
+    "three/addons/": "./vendor/three/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="line"></div>
+<div id="ta" class="tag"><b>before</b><span></span></div>
+<div id="tb" class="tag"><b>after</b><span></span></div>
+<div id="bar">
+  <button id="prev" title="left arrow">◀</button>
+  <select id="pick"></select>
+  <button id="next" title="right arrow">▶</button>
+  <span id="views"></span>
+  <label><input type="checkbox" id="wire"> wireframe</label>
+</div>
+<script type="module" src="compare.js"></script>
+</body>
+</html>
